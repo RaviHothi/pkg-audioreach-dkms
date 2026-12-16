@@ -253,6 +253,39 @@ static const struct snd_soc_dapm_widget max98090_dapm_widgets[] = {
 	SND_SOC_DAPM_SPK("Speaker", NULL),
 };
 
+static const struct snd_soc_dapm_widget talos_lyra_dapm_widgets[] = {
+	SND_SOC_DAPM_HP("Headphone", NULL),
+	SND_SOC_DAPM_MIC("Headset Mic12", NULL),
+	SND_SOC_DAPM_MIC("Headset Mic56", NULL),
+	SND_SOC_DAPM_MIC("Headset Mic34", NULL),
+	SND_SOC_DAPM_SPK("Receiver", NULL),
+	SND_SOC_DAPM_SPK("Speaker", NULL),
+};
+
+static const struct snd_soc_dapm_route talos_lyra_dapm_routes[] = {
+	{"IN12", NULL, "Headset Mic12"},
+	{"Headset Mic12", NULL, "MICBIAS"},
+	{"IN34", NULL, "Headset Mic34"},
+	{"Headset Mic34", NULL, "MICBIAS"},
+	{"IN56", NULL, "Headset Mic56"},
+	{"Headset Mic56", NULL, "MICBIAS"},
+	{"Headphone", NULL, "HPL"},
+	{"Headphone", NULL, "HPR"},
+	{"Receiver", NULL, "RCVL"},
+	{"Receiver", NULL, "RCVR"},
+	{"Speaker", NULL, "SPKL"},
+	{"Speaker", NULL, "SPKR"},
+};
+
+static const struct snd_kcontrol_new talos_lyra_max98090_controls[] = {
+	SOC_DAPM_PIN_SWITCH("Headset Mic12"),
+	SOC_DAPM_PIN_SWITCH("Headset Mic34"),
+	SOC_DAPM_PIN_SWITCH("Headset Mic56"),
+	SOC_DAPM_PIN_SWITCH("Headphone"),
+	SOC_DAPM_PIN_SWITCH("Receiver"),
+	SOC_DAPM_PIN_SWITCH("Speaker"),
+};
+
 static inline int qcs6490_get_mclk_freq(struct snd_pcm_hw_params *params)
 {
 	int rate = params_rate(params);
@@ -558,7 +591,10 @@ static void audioreach_get_link_name(const char **link_name, int dai_id,
 			*link_name = "CODEC_DMA-LPAIF_VA-TX-0";
 		break;
 	case RX_CODEC_DMA_RX_0:
-		*link_name = "CODEC_DMA-LPAIF_RXTX-RX-0";
+		if (qaif_interface)
+			*link_name = "CODEC_DMA-QAIF-RX-2";
+		else
+			*link_name = "CODEC_DMA-LPAIF_RXTX-RX-0";
 		break;
 	case RX_CODEC_DMA_RX_1:
 		if (qaif_interface)
@@ -568,7 +604,10 @@ static void audioreach_get_link_name(const char **link_name, int dai_id,
 		*link_name = "CODEC_DMA-LPAIF_RXTX-TX-0";
 		break;
 	case TX_CODEC_DMA_TX_3:
-		*link_name = "CODEC_DMA-LPAIF_RXTX-TX-3";
+		if (qaif_interface)
+			*link_name = "CODEC_DMA-QAIF-TX-0";
+		else
+			*link_name = "CODEC_DMA-LPAIF_RXTX-TX-3";
 		break;
 	case DISPLAY_PORT_RX_0:
 		*link_name = "DISPLAY_PORT-RX";
@@ -580,6 +619,8 @@ static void audioreach_get_link_name(const char **link_name, int dai_id,
 			*link_name = "MI2S-LPAIF_SDR-RX-PRIMARY";
 		else if (strstr(*link_name, "WSA2"))
 			*link_name = "MI2S-LPAIF_WSA2-RX-PRIMARY";
+		else if (strstr(*link_name, "WSA"))
+			*link_name = "MI2S-LPAIF_WSA-RX-PRIMARY";
 		else
 			*link_name = "MI2S-LPAIF-RX-PRIMARY";
 		break;
@@ -593,6 +634,8 @@ static void audioreach_get_link_name(const char **link_name, int dai_id,
 			*link_name = "MI2S-LPAIF_SDR-TX-PRIMARY";
 		else if (strstr(*link_name, "WSA2"))
 			*link_name = "MI2S-LPAIF_WSA2-TX-PRIMARY";
+		else if (strstr(*link_name, "WSA"))
+			*link_name = "MI2S-LPAIF_WSA-TX-PRIMARY";
 		else
 			*link_name = "MI2S-LPAIF-TX-PRIMARY";
 		break;
@@ -898,6 +941,249 @@ static int nord_snd_init(struct snd_soc_pcm_runtime *rtd)
 	return 0;
 }
 
+/*
+ * TDM slot description of a dai-link, parsed from the standard
+ * dai-tdm-slot-* properties of its cpu and codec child nodes.
+ */
+struct nord_tdm_slot_cfg {
+	unsigned int tx_mask;
+	unsigned int rx_mask;
+	unsigned int slots;
+	unsigned int slot_width;
+};
+
+/*
+ * The dai-link names are rewritten by audioreach_get_link_name(), so match the
+ * DT node on the cpu sound-dai phandle and its port id instead of on the name.
+ */
+static struct device_node *nord_get_link_node(struct snd_soc_pcm_runtime *rtd)
+{
+	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+	struct snd_soc_card *card = rtd->card;
+	struct of_phandle_args args;
+	struct device_node *np;
+	int ret;
+
+	if (!card->dev || !card->dev->of_node)
+		return NULL;
+
+	for_each_available_child_of_node(card->dev->of_node, np) {
+		struct device_node *cpu_np = of_get_child_by_name(np, "cpu");
+
+		if (!cpu_np)
+			continue;
+
+		ret = of_parse_phandle_with_args(cpu_np, "sound-dai",
+						 "#sound-dai-cells", 0, &args);
+		of_node_put(cpu_np);
+		if (ret)
+			continue;
+
+		if (args.np == rtd->dai_link->cpus[0].of_node &&
+		    args.args_count == 1 && args.args[0] == cpu_dai->id) {
+			of_node_put(args.np);
+			/* Reference to np is handed over to the caller */
+			return np;
+		}
+
+		of_node_put(args.np);
+	}
+
+	return NULL;
+}
+
+static int nord_parse_tdm_slot(struct device_node *np,
+			       struct nord_tdm_slot_cfg *cfg)
+{
+	memset(cfg, 0, sizeof(*cfg));
+
+	return snd_soc_of_parse_tdm_slot(np, &cfg->tx_mask, &cfg->rx_mask,
+					 &cfg->slots, &cfg->slot_width);
+}
+
+static int nord_normalize_tdm_slots(struct nord_tdm_slot_cfg *cpu_cfg,
+				    struct nord_tdm_slot_cfg *codec_cfg)
+{
+	unsigned int slots;
+	unsigned int slot_width;
+
+	if (cpu_cfg->slots && codec_cfg->slots && cpu_cfg->slots != codec_cfg->slots)
+		return -EINVAL;
+
+	if (cpu_cfg->slot_width && codec_cfg->slot_width &&
+	    cpu_cfg->slot_width != codec_cfg->slot_width)
+		return -EINVAL;
+
+	slots = cpu_cfg->slots ?: codec_cfg->slots;
+	if (!slots)
+		return 0;
+
+	slot_width = cpu_cfg->slot_width ?: codec_cfg->slot_width;
+	if (!slot_width)
+		return -EINVAL;
+
+	cpu_cfg->slots = slots;
+	codec_cfg->slots = slots;
+	cpu_cfg->slot_width = slot_width;
+	codec_cfg->slot_width = slot_width;
+
+	return 0;
+}
+
+/*
+ * Returns -ENOENT when the dai-link carries no TDM slot description at all,
+ * so callers can keep their legacy behaviour for such links.
+ */
+static int nord_get_dai_tdm_slots(struct snd_soc_pcm_runtime *rtd,
+				  struct nord_tdm_slot_cfg *cpu_cfg,
+				  struct nord_tdm_slot_cfg *codec_cfg)
+{
+	struct device_node *link_np, *cpu_np, *codec_np;
+	int ret;
+
+	link_np = nord_get_link_node(rtd);
+	if (!link_np)
+		return -ENOENT;
+
+	cpu_np = of_get_child_by_name(link_np, "cpu");
+	codec_np = of_get_child_by_name(link_np, "codec");
+	if (!cpu_np || !codec_np) {
+		ret = -ENOENT;
+		goto out;
+	}
+
+	ret = nord_parse_tdm_slot(cpu_np, cpu_cfg);
+	if (ret)
+		goto out;
+
+	ret = nord_parse_tdm_slot(codec_np, codec_cfg);
+	if (ret)
+		goto out;
+
+	ret = nord_normalize_tdm_slots(cpu_cfg, codec_cfg);
+out:
+	of_node_put(codec_np);
+	of_node_put(cpu_np);
+	of_node_put(link_np);
+
+	return ret;
+}
+
+static int nord_apply_dai_tdm_slots_cfg(struct snd_soc_pcm_runtime *rtd,
+					const struct nord_tdm_slot_cfg *cpu_cfg,
+					const struct nord_tdm_slot_cfg *codec_cfg)
+{
+	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+	struct snd_soc_dai *codec_dai;
+	int ret;
+	int i;
+
+	if (!cpu_cfg->slots)
+		return 0;
+
+	/*
+	 * The AudioReach backend DAIs are dummies that keep no TDM state, so
+	 * a missing .set_tdm_slot on the cpu side is not an error here.
+	 */
+	ret = snd_soc_dai_set_tdm_slot(cpu_dai, cpu_cfg->tx_mask, cpu_cfg->rx_mask,
+				       cpu_cfg->slots, cpu_cfg->slot_width);
+	if (ret && ret != -ENOTSUPP && ret != -EOPNOTSUPP)
+		return ret;
+
+	for_each_rtd_codec_dais(rtd, i, codec_dai) {
+		ret = snd_soc_dai_set_tdm_slot(codec_dai,
+					       codec_cfg->tx_mask,
+					       codec_cfg->rx_mask,
+					       codec_cfg->slots,
+					       codec_cfg->slot_width);
+		if (ret && ret != -ENOTSUPP && ret != -EOPNOTSUPP)
+			return ret;
+	}
+
+	return 0;
+}
+
+/*
+ * NORD runs an eight slot, 32 bit wide TDM frame on QAIF AUD RX/TX 8 with only
+ * some of the slots carrying audio, so neither the bit clock nor the codec side
+ * slot map follows from the channel count the way the generic TDM path assumes.
+ * Take the frame geometry from the dai-link instead.
+ */
+static int nord_hw_params(struct snd_pcm_substream *substream,
+			  struct snd_pcm_hw_params *params)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+	struct qcs6490_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
+	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+	struct nord_tdm_slot_cfg cpu_cfg;
+	struct nord_tdm_slot_cfg codec_cfg;
+	struct snd_soc_dai *codec_dai;
+	unsigned int slots;
+	unsigned int slot_width;
+	int bclk_freq;
+	int ret;
+	int i;
+
+	ret = nord_get_dai_tdm_slots(rtd, &cpu_cfg, &codec_cfg);
+	if (ret == -ENOENT) {
+		memset(&cpu_cfg, 0, sizeof(cpu_cfg));
+		memset(&codec_cfg, 0, sizeof(codec_cfg));
+	} else if (ret) {
+		return ret;
+	}
+
+	/*
+	 * The bit clock has to carry the whole frame, not just the active
+	 * slots, otherwise the interface runs at a fraction of the rate the
+	 * DSP and the codec expect. Keep the channel derived geometry for a
+	 * link that describes no slots.
+	 */
+	slots = cpu_cfg.slots ?: params_channels(params);
+	slot_width = cpu_cfg.slot_width ?: 32;
+
+	if (!slots || slots > 16)
+		return -EINVAL;
+
+	ret = snd_soc_dai_set_fmt(cpu_dai, SND_SOC_DAIFMT_BP_FP);
+	if (ret && ret != -ENOTSUPP && ret != -EOPNOTSUPP)
+		return ret;
+
+	if (data->snd_soc_common_priv->codec_dai_fmt) {
+		for_each_rtd_codec_dais(rtd, i, codec_dai) {
+			ret = snd_soc_dai_set_fmt(codec_dai,
+						  data->snd_soc_common_priv->codec_dai_fmt);
+			if (ret && ret != -EOPNOTSUPP)
+				return ret;
+		}
+	}
+
+	ret = nord_apply_dai_tdm_slots_cfg(rtd, &cpu_cfg, &codec_cfg);
+	if (ret)
+		return ret;
+
+	bclk_freq = snd_soc_tdm_params_to_bclk(params, slot_width, slots, 1);
+	if (bclk_freq <= 0)
+		return -EINVAL;
+
+	if (data->snd_soc_common_priv->mi2s_bclk_enable) {
+		ret = snd_soc_dai_set_sysclk(cpu_dai, LPAIF_MI2S_BCLK,
+					     bclk_freq, SND_SOC_CLOCK_IN);
+		if (ret)
+			return ret;
+	}
+
+	if (data->snd_soc_common_priv->codec_sysclk_set) {
+		for_each_rtd_codec_dais(rtd, i, codec_dai) {
+			ret = snd_soc_dai_set_sysclk(codec_dai, 0, bclk_freq,
+						     SND_SOC_CLOCK_IN);
+			if (ret)
+				return ret;
+		}
+	}
+
+	return 0;
+}
+
 static int qcs6490_tdm_hw_params(struct snd_pcm_substream *substream,
 				 struct snd_pcm_hw_params *params)
 {
@@ -910,6 +1196,13 @@ static int qcs6490_tdm_hw_params(struct snd_pcm_substream *substream,
 	unsigned int bclk_freq;
 	int ret;
 	int i;
+
+	/*
+	 * A board that needs more than this generic setup supplies its own
+	 * callback and takes the whole TDM configuration over from here.
+	 */
+	if (data->snd_soc_common_priv->snd_hw_params)
+		return data->snd_soc_common_priv->snd_hw_params(substream, params);
 
 	if (!slots || slots > 16)
 		return -EINVAL;
@@ -949,6 +1242,7 @@ static int qcs6490_tdm_hw_params(struct snd_pcm_substream *substream,
 static int qcs6490_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 					struct snd_pcm_hw_params *params)
 {
+	struct qcs6490_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
 	struct snd_interval *rate = hw_param_interval(params,
 						SNDRV_PCM_HW_PARAM_RATE);
@@ -958,6 +1252,34 @@ static int qcs6490_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 	rate->min = rate->max = 48000;
 
 	switch (cpu_dai->id) {
+	case PRIMARY_TDM_RX_0 ... QUINARY_TDM_TX_7:
+	case AIF_TDM_RX_0 ... AIF_TDM_TX_12: {
+		struct nord_tdm_slot_cfg cpu_cfg, codec_cfg;
+		unsigned int mask;
+		int ret;
+
+		/*
+		 * Only a board that configures TDM from the dai-link slot
+		 * description, that is one with its own hw_params callback,
+		 * gets the channel count derived from it.
+		 */
+		if (!data->snd_soc_common_priv->snd_hw_params)
+			break;
+
+		ret = nord_get_dai_tdm_slots(rtd, &cpu_cfg, &codec_cfg);
+		if (ret == -ENOENT)
+			break;
+		if (ret)
+			return ret;
+
+		/* Same slot mask selection as q6tdm_set_tdm_slot() */
+		mask = (cpu_dai->id & 0x1) ? cpu_cfg.tx_mask : cpu_cfg.rx_mask;
+		if (mask) {
+			channels->min = hweight32(mask);
+			channels->max = channels->min;
+		}
+		break;
+	}
 	case TX_CODEC_DMA_TX_0:
 	case TX_CODEC_DMA_TX_1:
 	case TX_CODEC_DMA_TX_2:
@@ -982,13 +1304,6 @@ static int qcs6490_snd_hw_params(struct snd_pcm_substream *substream,
 	int mclk_freq = qcs6490_get_mclk_freq(params);
 	int bclk_freq = qcs6490_get_bclk_freq(params);
 	int ret = 0;
-
-	if (pdata->snd_soc_common_priv->snd_hw_params) {
-		ret = pdata->snd_soc_common_priv->snd_hw_params(substream,
-						       params);
-		if (ret)
-			return ret;
-	}
 
 	switch (cpu_dai->id) {
 	case PRIMARY_MI2S_RX ... QUATERNARY_MI2S_TX:
@@ -1168,6 +1483,7 @@ static struct snd_soc_common kaanapali_priv_data = {
 
 static const struct snd_soc_common nord_priv_data = {
 	.driver_name = "nord",
+	.snd_hw_params = nord_hw_params,
 	.mi2s_bclk_enable = true,
 	.codec_dai_fmt = SND_SOC_DAIFMT_CBC_CFC |
 			 SND_SOC_DAIFMT_NB_NF |
@@ -1289,10 +1605,34 @@ static const struct snd_soc_common hawi_priv_data = {
 	.qaif_va_link = true,
 };
 
+static const struct snd_soc_common maili_priv_data = {
+	.driver_name = "maili",
+	.dapm_widgets = sa8775p_dapm_widgets,
+	.num_dapm_widgets = ARRAY_SIZE(sa8775p_dapm_widgets),
+	.codec_sysclk_set = true,
+	.mi2s_bclk_enable = true,
+	.wcd_jack = true,
+	.qaif_interface = true,
+	.qaif_va_link = true,
+};
+
+static const struct snd_soc_common talos_lyra_priv_data = {
+	.driver_name = "qcs615",
+	.dapm_widgets = talos_lyra_dapm_widgets,
+	.num_dapm_widgets = ARRAY_SIZE(talos_lyra_dapm_widgets),
+	.dapm_routes = talos_lyra_dapm_routes,
+	.num_dapm_routes = ARRAY_SIZE(talos_lyra_dapm_routes),
+	.controls = talos_lyra_max98090_controls,
+	.num_controls = ARRAY_SIZE(talos_lyra_max98090_controls),
+	.codec_dai_fmt = SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_BC_FC,
+	.codec_sysclk_set = true,
+};
+
 static const struct of_device_id snd_qcs6490_dt_match[] = {
 	{.compatible = "qcom,glymur-sndcard", .data = &glymur_priv_data},
 	{.compatible = "qcom,hawi-sndcard", .data = &hawi_priv_data},
 	{.compatible = "qcom,kaanapali-sndcard", .data = &kaanapali_priv_data},
+	{.compatible = "qcom,maili-sndcard", .data = &maili_priv_data},
 	{.compatible = "qcom,nord-sndcard", .data = &nord_priv_data},
 	{.compatible = "qcom,qcm6490-idp-sndcard", .data = &qcm6490_priv_data},
 	{.compatible = "qcom,qcs615-sndcard", .data = &qcs615_priv_data},
@@ -1308,6 +1648,7 @@ static const struct of_device_id snd_qcs6490_dt_match[] = {
 	{.compatible = "qcom,x1e80100-sndcard", .data = &x1e80100_priv_data},
 	{.compatible = "qcom,shikra-cqs-sndcard", .data = &shikra_cqs_priv_data},
 	{.compatible = "qcom,shikra-iqs-sndcard", .data = &shikra_iqs_priv_data},
+	{.compatible = "qcom,talos-lyra-sndcard", .data = &talos_lyra_priv_data},
 	{}
 };
 
